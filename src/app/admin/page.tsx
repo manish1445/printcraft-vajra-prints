@@ -29,6 +29,7 @@ export default function AdminDashboardPage() {
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [orderLoadError, setOrderLoadError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -42,9 +43,18 @@ export default function AdminDashboardPage() {
           setOrders([]);
           return;
         }
-        if (data.success && data.orders) setOrders(data.orders);
+        if (!res.ok || !data.success || !Array.isArray(data.orders)) {
+          throw new Error(data.error || "Unable to load saved order logs.");
+        }
+        setOrders(data.orders);
+        setOrderLoadError(null);
       })
-      .catch((err) => console.error("Error loading admin orders:", err))
+      .catch((err: unknown) => {
+        console.error("Error loading admin orders:", err);
+        setOrderLoadError(
+          err instanceof Error ? err.message : "Unable to load saved order logs."
+        );
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -97,6 +107,7 @@ export default function AdminDashboardPage() {
     await fetch("/api/admin/auth", { method: "DELETE" }).catch(() => {});
     setIsAuthenticated(false);
     setOrders([]);
+    setOrderLoadError(null);
     setAdminIdInput("");
     setPasswordInput("");
     setAuthError("");
@@ -345,6 +356,27 @@ export default function AdminDashboardPage() {
         </div>
       </div>
 
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 mb-3">
+        <div>
+          <h2 className="font-serif font-bold text-xl text-[#12161A]">Order Logs</h2>
+          <p className="text-xs text-[#8C8270] mt-1">
+            Saved orders, payment status, and production updates. Refreshes every 15 seconds.
+          </p>
+        </div>
+        <span className="text-[11px] text-[#8C8270]">
+          {orders.length} {orders.length === 1 ? "order" : "orders"} in the connected database
+        </span>
+      </div>
+
+      {orderLoadError && (
+        <div
+          role="alert"
+          className="p-3.5 mb-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs"
+        >
+          Could not load order logs: {orderLoadError}. Use Refresh Pipeline to try again.
+        </div>
+      )}
+
       {/* Pipeline Filter Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 mb-6 pb-4 border-b border-[#E8E2D5]">
         <div className="flex items-center gap-1.5 overflow-x-auto pb-2 sm:pb-0 scrollbar-none">
@@ -395,6 +427,7 @@ export default function AdminDashboardPage() {
                 <th className="py-3 px-4">Customer & City</th>
                 <th className="py-3 px-4">Print Jobs</th>
                 <th className="py-3 px-4">Amount</th>
+                <th className="py-3 px-4">Payment</th>
                 <th className="py-3 px-4">Proof Status</th>
                 <th className="py-3 px-4">Production Stage</th>
                 <th className="py-3 px-4 text-right">Prepress Action</th>
@@ -404,20 +437,30 @@ export default function AdminDashboardPage() {
               {loading ? (
                 Array.from({ length: 4 }).map((_, idx) => (
                   <tr key={idx}>
-                    <td colSpan={7} className="py-4 px-4">
+                    <td colSpan={8} className="py-4 px-4">
                       <div className="h-8 rounded-lg skeleton-shimmer w-full" />
                     </td>
                   </tr>
                 ))
               ) : filteredOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center">
+                  <td colSpan={8} className="py-12 text-center">
                     <div className="inline-flex flex-col items-center gap-2 text-[#6B6354]">
                       <Search size={24} className="text-[#B38F4D]" aria-hidden="true" />
                       <p className="font-serif font-semibold text-sm text-[#12161A]">
-                        No orders matching selected stage
+                        {orderLoadError
+                          ? "Order logs are unavailable"
+                          : orders.length === 0
+                          ? "No saved order logs yet"
+                          : "No orders matching selected filters"}
                       </p>
-                      <p className="text-xs">Try clearing your search query or switching pipeline tabs.</p>
+                      <p className="text-xs">
+                        {orderLoadError
+                          ? "Check the database connection, then refresh the order list."
+                          : orders.length === 0
+                          ? "New orders saved to the connected database will appear here."
+                          : "Clear your search or choose All Orders to see the full list."}
+                      </p>
                     </div>
                   </td>
                 </tr>
@@ -433,9 +476,9 @@ export default function AdminDashboardPage() {
                         {ord.orderNumber}
                       </Link>
                       <span className="text-[10px] text-[#8C8270]">
-                        {new Date(ord.createdAt).toLocaleDateString("en-IN", {
-                          month: "short",
-                          day: "numeric",
+                        {new Date(ord.createdAt).toLocaleString("en-IN", {
+                          dateStyle: "medium",
+                          timeStyle: "short",
                         })}
                       </span>
                     </td>
@@ -474,6 +517,37 @@ export default function AdminDashboardPage() {
                     {/* Revenue */}
                     <td className="py-3.5 px-4 font-serif font-bold text-sm text-[#12161A]">
                       ₹{ord.totalAmount.toLocaleString("en-IN")}
+                    </td>
+
+                    {/* Payment log */}
+                    <td className="py-3.5 px-4">
+                      <span
+                        className={`inline-block px-2 py-1 rounded-full text-[10px] font-bold ${
+                          ord.paymentStatus === "CAPTURED"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : ord.paymentStatus === "FAILED"
+                            ? "bg-rose-100 text-rose-800"
+                            : "bg-amber-100 text-amber-800"
+                        }`}
+                      >
+                        {ord.paymentStatus ?? "NOT RECORDED"}
+                      </span>
+                      {(ord.razorpayPaymentId || ord.paymentId) && (
+                        <span
+                          className="block mt-1 max-w-[150px] truncate font-mono text-[9px] text-[#8C8270]"
+                          title={ord.razorpayPaymentId || ord.paymentId}
+                        >
+                          Txn: {ord.razorpayPaymentId || ord.paymentId}
+                        </span>
+                      )}
+                      {ord.paymentError && (
+                        <span
+                          className="block mt-1 max-w-[150px] truncate text-[9px] text-rose-700"
+                          title={ord.paymentError}
+                        >
+                          {ord.paymentError}
+                        </span>
+                      )}
                     </td>
 
                     {/* Proof Status */}

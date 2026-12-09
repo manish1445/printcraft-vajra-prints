@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { normalizePhoneE164 } from "@/lib/phone";
 
 export interface User {
   id: string;        // internal unique id
@@ -18,7 +19,14 @@ export interface User {
 interface AuthState {
   users: User[];
   currentUser: User | null;
-  login: (userId: string, password?: string) => { success: boolean; error?: string };
+  verifyCredentials: (
+    userId: string,
+    password: string
+  ) => { success: boolean; user?: User; error?: string };
+  setCurrentUser: (user: User) => void;
+  checkRegistration: (
+    userData: Omit<User, "id" | "createdAt">
+  ) => { success: boolean; error?: string };
   register: (userData: Omit<User, "id" | "createdAt">) => { success: boolean; error?: string };
   updateProfile: (data: Partial<Omit<User, "id" | "createdAt">>) => void;
   logout: () => void;
@@ -59,7 +67,7 @@ export const useAuthStore = create<AuthState>()(
       users: PRESEEDED_USERS,
       currentUser: null,
 
-      login: (loginId: string, password?: string) => {
+      verifyCredentials: (loginId, password) => {
         const cleanId = loginId.trim().toLowerCase();
 
         // Try matching by userId first, then by email
@@ -71,17 +79,19 @@ export const useAuthStore = create<AuthState>()(
           return { success: false, error: "No account found with this User ID." };
         }
 
-        if (password && user.password && user.password !== password) {
+        if (user.password && user.password !== password) {
           return { success: false, error: "Incorrect password. Please try again." };
         }
 
-        set({ currentUser: user });
-        return { success: true };
+        return { success: true, user };
       },
 
-      register: (userData) => {
+      setCurrentUser: (user) => set({ currentUser: user }),
+
+      checkRegistration: (userData) => {
         const cleanUserId = (userData.userId || "").trim().toLowerCase();
         const cleanEmail = userData.email.trim().toLowerCase();
+        const cleanPhone = normalizePhoneE164(userData.phone);
 
         if (cleanUserId && get().users.some((u) => u.userId?.toLowerCase() === cleanUserId)) {
           return { success: false, error: "This User ID is already taken. Please choose another." };
@@ -90,6 +100,20 @@ export const useAuthStore = create<AuthState>()(
         if (get().users.some((u) => u.email.toLowerCase() === cleanEmail)) {
           return { success: false, error: "An account with this email already exists." };
         }
+
+        if (cleanPhone && get().users.some((u) => normalizePhoneE164(u.phone) === cleanPhone)) {
+          return { success: false, error: "An account with this mobile number already exists." };
+        }
+
+        return { success: true };
+      },
+
+      register: (userData) => {
+        const validation = get().checkRegistration(userData);
+        if (!validation.success) return validation;
+
+        const cleanUserId = (userData.userId || "").trim().toLowerCase();
+        const cleanEmail = userData.email.trim().toLowerCase();
 
         const newUser: User = {
           ...userData,
@@ -143,7 +167,8 @@ export const useAuthStore = create<AuthState>()(
         return {
           ...currentState,
           users: mergedUsers,
-          currentUser: persistedState?.currentUser || null,
+          // Require a fresh phone OTP after this update, even for an older saved session.
+          currentUser: null,
         };
       },
     }

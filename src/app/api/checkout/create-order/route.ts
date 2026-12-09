@@ -126,6 +126,13 @@ export async function POST(req: Request) {
       });
     }
 
+    if (!userId) {
+      return NextResponse.json(
+        { error: "Please sign in before placing an order." },
+        { status: 401 }
+      );
+    }
+
     const customerName =
       typeof body.customerName === "string" ? body.customerName.trim() : "";
     const customerEmail =

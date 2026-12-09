@@ -80,16 +80,19 @@ export default function CheckoutPage() {
   };
 
   useEffect(() => {
-    if (mounted && !currentUser) {
-      router.replace(`/login?redirect=${encodeURIComponent("/checkout")}`);
-    }
-  }, [mounted, currentUser, router]);
+    if (!mounted) return;
 
-  useEffect(() => {
-    if (mounted && items.length === 0 && !paymentCompleted) {
+    // Authentication takes priority over cart validation. Keeping both checks
+    // in one effect prevents an empty guest cart from racing to /cart first.
+    if (!currentUser) {
+      router.replace(`/login?redirect=${encodeURIComponent("/checkout")}`);
+      return;
+    }
+
+    if (items.length === 0 && !paymentCompleted) {
       router.replace("/cart");
     }
-  }, [mounted, items.length, paymentCompleted, router]);
+  }, [mounted, currentUser, items.length, paymentCompleted, router]);
 
   // Pre-fill from the logged-in customer (keeps demo defaults otherwise)
   useEffect(() => {
