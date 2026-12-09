@@ -4,13 +4,20 @@ import React, { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useAuthStore } from "@/store/useAuthStore";
+import type { User } from "@/store/useAuthStore";
+import { maskPhoneNumber, normalizePhoneE164 } from "@/lib/phone";
+
+type PendingPhoneOtp =
+  | { kind: "login"; phone: string; user: User }
+  | { kind: "register"; phone: string; userData: Omit<User, "id" | "createdAt"> };
 
 function LoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const redirect = searchParams.get("redirect") || "/";
 
-  const { login, register, currentUser } = useAuthStore();
+  const { verifyCredentials, setCurrentUser, checkRegistration, register, currentUser } =
+    useAuthStore();
 
   const [tab, setTab] = useState<"login" | "register">("login");
 
@@ -28,6 +35,10 @@ function LoginContent() {
   const [regError, setRegError] = useState("");
 
   const [loading, setLoading] = useState(false);
+  const [pendingPhoneOtp, setPendingPhoneOtp] = useState<PendingPhoneOtp | null>(null);
+  const [otpCode, setOtpCode] = useState("");
+  const [otpError, setOtpError] = useState("");
+  const [resendSeconds, setResendSeconds] = useState(0);
 
   useEffect(() => {
     if (currentUser) {
@@ -35,44 +46,157 @@ function LoginContent() {
     }
   }, [currentUser, router, redirect]);
 
-  const handleLogin = (e: React.FormEvent) => {
+  const submitPhoneOtpRequest = async (body: Record<string, string>) => {
+    const response = await fetch("/api/auth/phone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(result.error || "Phone verification failed. Please try again.");
+    }
+  };
+
+  useEffect(() => {
+    if (resendSeconds <= 0) return;
+    const timer = window.setTimeout(() => setResendSeconds((seconds) => seconds - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendSeconds]);
+
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError("");
     if (!loginId.trim() || !loginPassword.trim()) {
       setLoginError("Please enter your User ID and password.");
       return;
     }
-    setLoading(true);
-    const result = login(loginId.trim(), loginPassword);
-    setLoading(false);
-    if (!result.success) {
+
+    const result = verifyCredentials(loginId.trim(), loginPassword);
+    if (!result.success || !result.user) {
       setLoginError(result.error || "Login failed.");
+      return;
+    }
+
+    const user = result.user;
+    const phone = normalizePhoneE164(user.phone);
+    if (!phone) {
+      setLoginError("This account needs a valid mobile number before it can sign in.");
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await submitPhoneOtpRequest({ action: "send", phone });
+      setPendingPhoneOtp({ kind: "login", phone, user });
+      setOtpCode("");
+      setOtpError("");
+      setResendSeconds(60);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Could not send the verification code.");
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleRegister = (e: React.FormEvent) => {
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError("");
-    if (!regId.trim() || !regPassword.trim() || !regName.trim()) {
-      setRegError("User ID, password, and full name are required.");
+    if (!regId.trim() || !regPassword.trim() || !regName.trim() || !regPhone.trim()) {
+      setRegError("User ID, password, full name, and mobile number are required.");
       return;
     }
-    setLoading(true);
-    const result = register({
+
+    const phone = normalizePhoneE164(regPhone);
+    if (!phone) {
+      setRegError("Enter a valid mobile number, such as +91 98765 43210.");
+      return;
+    }
+
+    const userData: Omit<User, "id" | "createdAt"> = {
       userId: regId.includes("@") ? regId.split("@")[0] : regId,
       fullName: regName,
       email: regId.includes("@") ? regId : `${regId}@printcraft.local`,
-      phone: regPhone,
+      phone,
       companyName: "",
       password: regPassword,
       shippingAddress: regAddress,
       city: "",
       pincode: "",
-    });
-    setLoading(false);
-    if (!result.success) {
-      setRegError(result.error || "Registration failed.");
+    };
+    const validation = checkRegistration(userData);
+    if (!validation.success) {
+      setRegError(validation.error || "Unable to create this account.");
+      return;
     }
+
+    setLoading(true);
+    try {
+      await submitPhoneOtpRequest({ action: "send", phone });
+      setPendingPhoneOtp({ kind: "register", phone, userData });
+      setOtpCode("");
+      setOtpError("");
+      setResendSeconds(60);
+    } catch (error) {
+      setRegError(error instanceof Error ? error.message : "Could not send the verification code.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingPhoneOtp) return;
+    setOtpError("");
+    setLoading(true);
+    try {
+      await submitPhoneOtpRequest({
+        action: "verify",
+        phone: pendingPhoneOtp.phone,
+        token: otpCode.trim(),
+      });
+
+      if (pendingPhoneOtp.kind === "login") {
+        setCurrentUser(pendingPhoneOtp.user);
+      } else {
+        const result = register(pendingPhoneOtp.userData);
+        if (!result.success) {
+          setPendingPhoneOtp(null);
+          setRegError(result.error || "Registration failed.");
+          return;
+        }
+      }
+
+      setPendingPhoneOtp(null);
+      setOtpCode("");
+      setResendSeconds(0);
+    } catch (error) {
+      setOtpError(error instanceof Error ? error.message : "That code could not be verified.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (!pendingPhoneOtp || resendSeconds > 0) return;
+    setLoading(true);
+    setOtpError("");
+    try {
+      await submitPhoneOtpRequest({ action: "send", phone: pendingPhoneOtp.phone });
+      setOtpError("A new code has been sent.");
+      setResendSeconds(60);
+    } catch (error) {
+      setOtpError(error instanceof Error ? error.message : "Could not resend the code.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const cancelPhoneOtp = () => {
+    setPendingPhoneOtp(null);
+    setOtpCode("");
+    setOtpError("");
+    setResendSeconds(0);
   };
 
   const fillDemo = (userId: string, pw: string) => {
@@ -126,10 +250,68 @@ function LoginContent() {
           </div>
 
           <div className="p-7">
+            {pendingPhoneOtp && (
+              <form onSubmit={handleVerifyOtp} className="space-y-5">
+                <div>
+                  <h2 className="text-lg font-semibold text-[#12161A]">Verify your mobile number</h2>
+                  <p className="mt-1 text-sm text-[#8C8270]">
+                    Enter the 6-digit code sent to {maskPhoneNumber(pendingPhoneOtp.phone)}.
+                  </p>
+                </div>
+
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  aria-label="6-digit verification code"
+                  placeholder="Enter 6-digit code"
+                  className="w-full px-4 py-3 rounded-lg border border-[#D6CEBD] bg-[#FDFBF7] text-[#12161A] text-center text-lg tracking-[0.4em] focus:outline-none focus:ring-2 focus:ring-[#D4AF37]/50 focus:border-[#D4AF37] transition"
+                />
+
+                {otpError && (
+                  <div className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-4 py-2.5">
+                    {otpError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading || otpCode.length !== 6}
+                  className="w-full py-3 bg-[#12161A] text-[#FDFBF7] rounded-lg text-sm font-semibold tracking-wide hover:bg-neutral-800 transition shadow-sm disabled:opacity-60"
+                >
+                  {loading ? "Verifying…" : "Verify & Sign In"}
+                </button>
+
+                <div className="flex items-center justify-between text-xs">
+                  <button
+                    type="button"
+                    disabled={loading || resendSeconds > 0}
+                    onClick={handleResendOtp}
+                    className="text-[#8C8270] hover:text-[#12161A] disabled:opacity-50"
+                  >
+                    {resendSeconds > 0 ? `Resend code in ${resendSeconds}s` : "Resend code"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={cancelPhoneOtp}
+                    className="text-[#D4AF37] hover:underline font-medium"
+                  >
+                    Back
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* ─── SIGN IN TAB ─── */}
-            {tab === "login" && (
+            {tab === "login" && !pendingPhoneOtp && (
               <form onSubmit={handleLogin} className="space-y-5">
                 {/* Quick demo fills */}
+                {process.env.NODE_ENV !== "production" && (
                 <div>
                   <p className="text-xs text-[#8C8270] mb-2 font-medium uppercase tracking-wider">
                     Quick Demo Fill
@@ -151,6 +333,7 @@ function LoginContent() {
                     </button>
                   </div>
                 </div>
+                )}
 
                 <div className="border-t border-[#E8E2D5]" />
 
@@ -210,7 +393,7 @@ function LoginContent() {
             )}
 
             {/* ─── REGISTER TAB ─── */}
-            {tab === "register" && (
+            {tab === "register" && !pendingPhoneOtp && (
               <form onSubmit={handleRegister} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5346] mb-1.5">
@@ -255,13 +438,14 @@ function LoginContent() {
 
                 <div>
                   <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5346] mb-1.5">
-                    Phone
+                    Mobile Number <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="tel"
                     value={regPhone}
                     onChange={(e) => setRegPhone(e.target.value)}
-                    placeholder="+91 98450 00000"
+                    placeholder="+91 98765 43210"
+                    required
                     className="w-full px-4 py-2.5 rounded-lg border border-[#D6CEBD] bg-[#FDFBF7] text-[#12161A] text-sm focus:outline-none focus:ring-2 focus:ring-[#D4AF37]/50 focus:border-[#D4AF37] transition"
                   />
                 </div>
